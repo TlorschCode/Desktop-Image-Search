@@ -3,6 +3,10 @@ from PIL import Image
 from transformers import AutoProcessor, AutoModel
 import hashlib
 import os
+from pillow_heif import register_heif_opener
+import pillow_jxl
+
+register_heif_opener()
 
 MODEL_ID = "google/siglip2-base-patch16-224"
 

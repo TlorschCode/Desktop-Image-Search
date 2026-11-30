@@ -68,8 +68,6 @@ def main():
             elif message.startswith("INDEX|"):
                 image_path = message[6:]
 
-                send_message(pipe, "OK")
-
                 image_info = indexer.index_image(image_path)
                 result = database.add_image(image_info)
 

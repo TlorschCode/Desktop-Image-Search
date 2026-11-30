@@ -17,9 +17,17 @@ $ErrorActionPreference = "Stop"
 
 # Supported image formats
 $ImageExtensions = @(
-    ".png", ".jpg", ".jpeg", ".webp",
-    ".bmp", ".gif", ".tif", ".tiff",
-    ".avif", ".heic"
+    # Common formats
+    ".jpg", ".jpeg", ".jpe",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+
+    # Formats requiring additional Pillow support
+    ".avif",
+    ".heic", ".heif",
+    ".jxl"
 )
 
 # Successfully indexed files and their last-known fingerprints.
