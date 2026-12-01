@@ -77,15 +77,17 @@ def main():
                 # check to see if image is already in database
                 image_sha256 = indexer.get_sha256(image_path)
                 if image_sha256 is None:
-                    send_message(pipe, "ERROR_NOT_FOUND")
-                image = database.get_image_by_sha256(image_sha256)  # none if not found
-                # TODO: FIX
-                if (image is not None) and (database.get_image_by_path(image_path) != image): # the image associated with our path in the database is the same as the one we're inputting
+                    send_message(pipe, "ERROR__FILE_NOT_FOUND")
+                # If exact image is not in database
+                if database.get_image_by_sha256(image_sha256) is None or database.get_image_by_path(image_path) is None:
                     image_info = indexer.index_image(image_path)
-                    result = database.add_image(image_info)
-                    send_message(pipe, "INDEXED")
-
-                send_message(pipe, result)
+                    if image_info is None:
+                        send_message(pipe, "ERROR__BAD_FILE")
+                    else:
+                        result = database.add_image(image_info)
+                        send_message(pipe, "INDEXED")
+                else:
+                    send_message(pipe, "ALREADY_INDEXED")
 
             elif message.startswith("DELETE|"): # responses: DELETED | NOT_FOUND
                 image_path = message[7:]
@@ -93,10 +95,10 @@ def main():
                 if database.delete_image(image_path):
                     send_message(pipe, "DELETED")
                 else:
-                    send_message(pipe, "NOT_FOUND")
-
+                    send_message(pipe, "ERROR__FILE_NOT_FOUND")
+                    
             else:
-                send_message(pipe, "UNKNOWN_COMMAND")
+                send_message(pipe, "ERROR__UNKNOWN_COMMAND")
 
        
         except Exception as e:
