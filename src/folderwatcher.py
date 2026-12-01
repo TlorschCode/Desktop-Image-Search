@@ -384,6 +384,10 @@ class ImageWatcher:
 
         if self._client.index(path):
             self._indexed[key] = fingerprint
+            with open(".indexed_cache.psv", "a") as cache:
+                if cache.read() == "":
+                    cache.write("path|fingerprint\n")
+                cache.write(f"{key}|{fingerprint}\n")
             log.info("Successfully submitted image: %s", path)
         else:
             log.error("Image indexing failed: %s", path)
