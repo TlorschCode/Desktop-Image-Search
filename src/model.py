@@ -5,31 +5,37 @@ import hashlib
 import os
 from pillow_heif import register_heif_opener
 import pillow_jxl
+from rapidocr import RapidOCR, EngineType
 
 register_heif_opener()
 
 MODEL_ID = "google/siglip2-base-patch16-224"
 
+def embedding2bytes(embedding):
+    return embedding.detach().cpu().numpy().astype("float32").tobytes()
 
 class ImageInfo():
     """
-    path, width, height, file_size, embedding, format, sha256
+    path, width, height, file_size, embedding, format, sha256, raw_text, text_embedding
     """
-    def __init__(self, path, width, height, file_size, format, embedding, sha256):
+    def __init__(self, path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding):
         self.path = path
         self.width = width
         self.height = height
         self.format = format
         self.file_size = file_size
         self.sha256 = sha256
-        
-        self.embedding = embedding
+        self.image_embedding = image_embedding
 
-    def as_tuple(self, embedding2bytes=True) -> tuple:
-        if embedding2bytes:
-            return (self.path, self.width, self.height, self.file_size, self.format, self.embedding.detach().cpu().numpy().astype("float32").tobytes(), self.sha256)
+        self.raw_text = raw_text
+        self.text_embedding = text_embedding
+
+
+    def as_tuple(self, doEmbedding2bytes=True) -> tuple:
+        if doEmbedding2bytes:
+            return (self.path.lower(), self.width, self.height, self.file_size, self.format, embedding2bytes(self.image_embedding), self.sha256, self.raw_text, embedding2bytes(self.text_embedding))
         else:
-            return (self.path, self.width, self.height, self.file_size, self.format, self.embedding, self.sha256)
+            return (self.path, self.width, self.height, self.file_size, self.format, self.image_embedding, self.sha256, self.raw_text, self.text_embedding)
 
 
 
@@ -49,30 +55,89 @@ class ImageIndexer():
         ).to(self.device)
         
         self.model.eval()
+        self.ocr = RapidOCR(
+            params={
+                "Det.engine_type": EngineType.TORCH,
+                "Cls.engine_type": EngineType.TORCH,
+                "Rec.engine_type": EngineType.TORCH,
 
-    def index_image(self, image_path: str) -> ImageInfo:
+                "EngineConfig.torch.use_cuda": True,
+                "EngineConfig.torch.cuda_ep_cfg.device_id": 0,
+            }
+        )
+
+
+    def get_sha256(self, image_path: str) -> str | None:
+        try:
+            with open(image_path, "rb") as file:
+                return hashlib.file_digest(file, "sha256").hexdigest()
+        except:
+            return None
+
+    
+    def extract_text(self, image_path: str) -> str:
+        results = self.ocr(image_path)
+
+        if results.txts is None:
+            return ""
+
+        return " ".join(results.txts)
+
+
+    def get_text_embedding(self, text: str):
+        inputs = self.processor(
+            text=[text],
+            padding="max_length",
+            truncation=True,
+            max_length=64,
+            return_tensors="pt"
+        ).to(self.device)
+
+        with torch.inference_mode():
+            features = self.model.get_text_features(**inputs)
+
+            if not isinstance(features, torch.Tensor):
+                features = features.pooler_output
+
+            features = torch.nn.functional.normalize(
+                features, dim=-1
+            )
+
+        return features
+    
+
+    def index_image(self, image_path: str) -> ImageInfo | None:
+        # TODO: First check path against database to ensure no duplicates, by checking path and sha256
+
         # Load an image
-        image = Image.open(image_path)
+        try:
+            image = Image.open(image_path)
+        except:
+            return None
         width, height = image.size
-        format = image.format
+        img_format = image.format
         image = image.convert("RGB")
     
         inputs = self.processor(
             images=image,
             return_tensors="pt"
         ).to(self.device)
-    
+        
+        image.close()
+
         # Generate image embedding
         with torch.inference_mode():
-            features = self.model.get_image_features(**inputs)
+            img_features = self.model.get_image_features(**inputs)
             # Handle Transformers versions returning a model output
-            if not isinstance(features, torch.Tensor):
-                features = features.pooler_output
+            if not isinstance(img_features, torch.Tensor):
+                img_features = img_features.pooler_output
             # normalize I think
-            features = torch.nn.functional.normalize(features, dim=-1)
-        
-        with open(image_path, "rb") as file:
-            sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+            img_features = torch.nn.functional.normalize(img_features, dim=-1)
 
-        return ImageInfo(image_path, width, height, os.path.getsize(image_path), format, features, sha256)
-    
+        
+        raw_text = self.extract_text(image_path)
+        text_embedding = self.get_text_embedding(raw_text)
+
+        return ImageInfo(image_path, width, height, os.path.getsize(image_path), img_format, img_features, self.get_sha256(image_path), raw_text, text_embedding)
+
+

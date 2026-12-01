@@ -1,4 +1,3 @@
-
 param(
     [switch]$Log,
 
@@ -10,7 +9,10 @@ param(
 
     [int]$ConnectTimeoutMs = 5000,
 
-    [int]$FileTimeoutSeconds = 120
+    [int]$FileTimeoutSeconds = 120,
+
+    # Files not modified for at least this long skip the stability polling.
+    [int]$SettleSeconds = 10
 )
 
 $ErrorActionPreference = "Stop"
@@ -80,6 +82,30 @@ function Test-ImageFile {
 
 function Wait-ForFile {
     param([string]$File)
+
+    # Fast path: a file that hasn't been modified recently is almost
+    # certainly finished. Confirm it isn't locked and skip the polling.
+    # If it is missing, locked, or recently modified, fall through to
+    # the full stability check below.
+    try {
+        $item = Get-Item -LiteralPath $File -ErrorAction Stop
+        $age = [DateTime]::UtcNow - $item.LastWriteTimeUtc
+
+        if ($age.TotalSeconds -ge $SettleSeconds) {
+            $stream = [System.IO.File]::Open(
+                $File,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read,
+                [System.IO.FileShare]::None
+            )
+
+            $stream.Dispose()
+            return $true
+        }
+    }
+    catch {
+        # Fall through to the stability check.
+    }
 
     $previousFingerprint = $null
     $stableCount = 0
@@ -430,4 +456,3 @@ finally {
 
     Write-Log "Watcher stopped."
 }
-

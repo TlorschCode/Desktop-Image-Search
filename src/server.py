@@ -2,7 +2,7 @@ import win32pipe
 import win32file
 import pywintypes
 import traceback
-from model import ImageIndexer
+from model import ImageIndexer, embedding2bytes
 from database import Database
 
 
@@ -49,6 +49,12 @@ def main():
     print("Loaded Indexer")
     running = True
 
+    # while True:
+    #     query = input("Search Query:  ")
+    #     results = database.search_for_image_embed(embedding2bytes(indexer.get_text_embedding(query)), return_count=5)
+    #     output = [(results[i][0].path, results[i][1]) for i in range(5)]
+    #     print(output)
+
     while running:
         pipe = create_named_pipe()
         print("created pipe")
@@ -68,8 +74,16 @@ def main():
             elif message.startswith("INDEX|"):
                 image_path = message[6:]
 
-                image_info = indexer.index_image(image_path)
-                result = database.add_image(image_info)
+                # check to see if image is already in database
+                image_sha256 = indexer.get_sha256(image_path)
+                if image_sha256 is None:
+                    send_message(pipe, "ERROR_NOT_FOUND")
+                image = database.get_image_by_sha256(image_sha256)  # none if not found
+                # TODO: FIX
+                if (image is not None) and (database.get_image_by_path(image_path) != image): # the image associated with our path in the database is the same as the one we're inputting
+                    image_info = indexer.index_image(image_path)
+                    result = database.add_image(image_info)
+                    send_message(pipe, "INDEXED")
 
                 send_message(pipe, result)
 

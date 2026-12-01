@@ -1,38 +1,82 @@
 import sqlite3
 from model import ImageInfo
+import numpy as np
 
 class Database:
     def __init__(self, database_path=r"C:\SCRIPTS\database\images.db"):
         self.connection = sqlite3.connect(database_path)
         self.connection.execute("""
         CREATE TABLE IF NOT EXISTS images (
-            id INTEGER PRIMARY KEY,
-            path TEXT UNIQUE NOT NULL,
-            width INTEGER NOT NULL,
-            height INTEGER NULL,
-            file_size INTEGER,
-            format TEXT NOT NULL,
-            embedding BLOB NOT NULL,
-            sha256 TEXT NOT NULL
+            id        INTEGER PRIMARY KEY,
+            path      TEXT UNIQUE NOT NULL,
+            width     INTEGER     NOT NULL,
+            height    INTEGER     NOT NULL,
+            file_size INTEGER     NOT NULL,
+            format    TEXT        NOT NULL,
+            image_embedding BLOB  NOT NULL,
+            sha256    TEXT        NOT NULL,
+            raw_text  TEXT        NOT NULL,
+            text_embedding BLOB   NOT NULL
         )
         """)
+        self._image_cache = None
+
+
+    def _get_image_matrix(self):
+        if self._image_cache is None:
+            rows = self.get_all_image_embeddings()
+            if not rows:
+                self._image_cache = (np.empty(0, dtype=np.int64),
+                                    np.empty((0, 0), dtype=np.float32))
+            else:
+                ids = np.array([r[0] for r in rows], dtype=np.int64)
+                blob = b"".join(r[1] for r in rows)
+                dim = len(rows[0][1]) // 4            # 4 bytes per float32
+                matrix = np.frombuffer(blob, dtype=np.float32).reshape(-1, dim)
+                self._image_cache = (ids, matrix)
+        return self._image_cache
 
     
     def add_image(self, image_info: ImageInfo):
-        sql = "INSERT OR IGNORE INTO images (path, width, height, file_size, format, embedding, sha256) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        sql = """
+        INSERT INTO images (path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding) 
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) 
+        ON CONFLICT (path) DO UPDATE SET
+            width = excluded.width,
+            height = excluded.height,
+            file_size = excluded.file_size,
+            format = excluded.format,
+            image_embedding = excluded.image_embedding,
+            sha256 = excluded.sha256,
+            raw_text = excluded.raw_text,
+            text_embedding = excluded.text_embedding;
+        """
         row_data = image_info.as_tuple()
         cursor = self.connection.execute(sql, row_data)
         self.connection.commit()
+
+        self.image_cache = None
 
         if cursor.rowcount == 0:
             return "ALREADY_INDEXED"
         else:
             return "INDEXED"
 
+    def get_image_by_sha256(self, sha256) -> ImageInfo | None:
+        cursor = self.connection.execute(
+            "SELECT path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding FROM images WHERE sha256 = ? LIMIT 1",
+            (sha256,)
+        )
+        
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        
+        return ImageInfo(*row)
 
     def get_image_by_path(self, path) -> ImageInfo | None:
         cursor = self.connection.execute(
-            "SELECT path, width, height, file_size, format, embedding, sha256 FROM images WHERE path = ? LIMIT 1",
+            "SELECT path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding FROM images WHERE path = ? LIMIT 1",
             (path,)
         )
         
@@ -46,7 +90,7 @@ class Database:
     def get_image_by_id(self, id) -> ImageInfo | None:
 
         cursor = self.connection.execute(
-            "SELECT path, width, height, file_size, format, embedding, sha256 FROM images WHERE id = ? LIMIT 1",
+            "SELECT path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding FROM images WHERE id = ? LIMIT 1",
             (id,)
         )
 
@@ -57,14 +101,42 @@ class Database:
         return ImageInfo(*row)
 
 
-    def get_all_embeddings(self) -> tuple:
-        cursor = self.connection.execute("SELECT id, embedding FROM images")
+    def get_all_image_embeddings(self) -> tuple:
+        cursor = self.connection.execute("SELECT id, image_embedding FROM images")
         return cursor.fetchall()
+    
+
+    def get_all_text_embeddings(self) -> tuple:
+        cursor = self.connection.execute("SELECT id, text_embedding FROM images")
+        return cursor.fetchall()
+
+
+    def search_for_image_embed(self, text_embedding, return_count=1):
+        ids, matrix = self._get_image_matrix()
+        if len(ids) == 0:
+            return None
+
+        query = np.frombuffer(text_embedding, dtype=np.float32).copy()
+        query /= np.linalg.norm(query)
+
+        scores = matrix @ query # cosine similarity, shape (N,)
+
+        if return_count == 1:
+            best = int(np.argmax(scores))
+            image = self.get_image_by_id(int(ids[best]))
+            return image, float(scores[best])
+
+        return_count = min(return_count, len(scores))
+        top = np.argpartition(scores, -return_count)[-return_count:]          # O(N), unordered top k
+        top = top[np.argsort(scores[top])[::-1]]        # sort only those k
+        return [(self.get_image_by_id(int(ids[i])), float(scores[i])) for i in top]
+        
 
     
     def delete_image(self, path):
         cursor = self.connection.execute("DELETE FROM images WHERE path = ?", (path,))
         self.connection.commit()
+        self._image_cache = None
         return cursor.rowcount > 0
 
 
