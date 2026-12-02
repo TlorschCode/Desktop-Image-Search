@@ -1,7 +1,9 @@
 import sqlite3
-from model import ImageInfo
+from model import ImageInfo, ImageIndexer, embedding2bytes
 import numpy as np
 from pipe_communication import ComError, Coms, Communication
+from search import Query
+
 
 class Database:
     def __init__(self, database_path=r"C:\SCRIPTS\database\images.db"):
@@ -21,21 +23,7 @@ class Database:
         )
         """)
         self._image_cache = None
-
-
-    def _get_image_matrix(self):
-        if self._image_cache is None:
-            rows = self.get_all_image_embeddings()
-            if not rows:
-                self._image_cache = (np.empty(0, dtype=np.int64),
-                                    np.empty((0, 0), dtype=np.float32))
-            else:
-                ids = np.array([r[0] for r in rows], dtype=np.int64)
-                blob = b"".join(r[1] for r in rows)
-                dim = len(rows[0][1]) // 4            # 4 bytes per float32
-                matrix = np.frombuffer(blob, dtype=np.float32).reshape(-1, dim)
-                self._image_cache = (ids, matrix)
-        return self._image_cache
+        self._text_cache = None
 
     
     def add_image(self, image_info: ImageInfo):
@@ -57,6 +45,7 @@ class Database:
         self.connection.commit()
 
         self._image_cache = None
+        self._text_cache = None
 
         if cursor.rowcount == 0:
             return Coms.INDEX.response(1)
@@ -102,25 +91,136 @@ class Database:
         return ImageInfo(*row)
 
 
-    def get_all_image_embeddings(self) -> tuple:
-        cursor = self.connection.execute("SELECT id, image_embedding FROM images")
+    def get_all_image_embeddings(self, ids=None) -> list:
+        return self._fetch_embeddings("image_embedding", ids)
+
+    def get_all_text_embeddings(self, ids=None) -> list:
+        return self._fetch_embeddings("text_embedding", ids)
+
+    def _fetch_embeddings(self, column, ids=None):
+        if ids is None:
+            return self.connection.execute(f"SELECT id, {column} FROM images ORDER BY id").fetchall()
+        rows = []
+        for i in range(0, len(ids), 500):   # chunk: SQLite caps the number of ? parameters
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            rows += self.connection.execute(
+                f"SELECT id, {column} FROM images WHERE id IN ({marks}) ORDER BY id", chunk
+            ).fetchall()
+        return rows
+
+    def get_all_raw_text(self) -> tuple:
+        cursor = self.connection.execute("SELECT id, raw_text FROM images")
         return cursor.fetchall()
+
+    def search_raw_text(self, search_term: str) -> list[int]:
+        escaped = search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        
+        cursor = self.connection.execute(
+            "SELECT id FROM images WHERE raw_text LIKE ? ESCAPE '\\'",
+            (pattern,)
+        )
+        return [row[0] for row in cursor.fetchall()]
+
+
+    def _build_matrix(self, fetch_fn):
+            rows = fetch_fn()
+            if not rows:
+                return (np.empty(0, dtype=np.int64),
+                        np.empty((0, 0), dtype=np.float32))
+            
+            ids = np.array([r[0] for r in rows], dtype=np.int64)
+            blob = b"".join(r[1] for r in rows)
+            dim = len(rows[0][1]) // 4
+            matrix = np.frombuffer(blob, dtype=np.float32).reshape(-1, dim)
+            
+            # L2-normalize once when building the cache
+            norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+            norms[norms == 0] = 1.0
+            matrix = matrix / norms
+            
+            return (ids, matrix)
     
+    
+    def _get_image_matrix(self, ids=None):
+        if ids is not None:
+            return self._build_matrix(lambda: self.get_all_image_embeddings(ids))
+        if self._image_cache is None:
+            self._image_cache = self._build_matrix(self.get_all_image_embeddings)
+        return self._image_cache
 
-    def get_all_text_embeddings(self) -> tuple:
-        cursor = self.connection.execute("SELECT id, text_embedding FROM images")
-        return cursor.fetchall()
+    def _get_text_matrix(self, ids=None):
+        if ids is not None:
+            return self._build_matrix(lambda: self.get_all_image_embeddings(ids))
+        if self._text_cache is None:
+            self._text_cache = self._build_matrix(self.get_all_text_embeddings)
+        return self._text_cache
 
+    # def search_for_image_embed(self, text_embedding, return_count=1):
+    #     ids, matrix = self._get_image_matrix()
+    #     if len(ids) == 0:
+    #         return None
 
-    def search_for_image_embed(self, text_embedding, return_count=1):
-        ids, matrix = self._get_image_matrix()
+    #     query = np.frombuffer(text_embedding, dtype=np.float32).copy()
+    #     query /= np.linalg.norm(query)
+
+    #     scores = matrix @ query # cosine similarity, shape (N,)
+
+    #     if return_count == 1:
+    #         best = int(np.argmax(scores))
+    #         image = self.get_image_by_id(int(ids[best]))
+    #         return image, float(scores[best])
+
+    #     return_count = min(return_count, len(scores))
+    #     top = np.argpartition(scores, -return_count)[-return_count:]          # O(N), unordered top k
+    #     top = top[np.argsort(scores[top])[::-1]]        # sort only those k
+    #     return [(self.get_image_by_id(int(ids[i])), float(scores[i])) for i in top]
+
+    def search(self, query: Query, indexer: ImageIndexer, return_count=5):
+        raw_text_results = None
+        if query.text_exact is not None:
+            raw_text_results = self.search_raw_text(query.text_exact)
+            if len(raw_text_results) == 0:
+                return None
+
+        ids, image_matrix = self._get_image_matrix(raw_text_results)
+        ids, text_matrix = self._get_text_matrix(raw_text_results)
         if len(ids) == 0:
             return None
 
-        query = np.frombuffer(text_embedding, dtype=np.float32).copy()
-        query /= np.linalg.norm(query)
+        image_embed_scores = None
+        text_embed_scores = None
 
-        scores = matrix @ query # cosine similarity, shape (N,)
+        if query.image_text_embed is not None:
+            image_text_embed = np.frombuffer(embedding2bytes(indexer.get_text_embedding(query.image_text_embed)), dtype=np.float32).copy()
+            if not np.any(image_text_embed):
+                image_text_embed = None
+            else:
+                image_text_embed /= np.linalg.norm(image_text_embed)
+                image_embed_scores = image_matrix @ image_text_embed # cosine similarity, shape (N,)
+
+        if query.text_text_embed is not None:
+            text_text_embed = np.frombuffer(embedding2bytes(indexer.get_text_embedding(query.text_text_embed)), dtype=np.float32).copy()
+            if not np.any(text_text_embed):
+                text_text_embed = None
+            else:
+                text_text_embed /= np.linalg.norm(text_text_embed)
+                text_embed_scores = text_matrix @ text_text_embed
+
+        scores = None
+        if image_embed_scores is not None and text_embed_scores is not None:
+            scores = (image_embed_scores + text_embed_scores) / 2
+        elif image_embed_scores is not None:
+            scores = image_embed_scores
+        elif text_embed_scores is not None:
+            scores = text_embed_scores
+
+        if scores is None:
+            if raw_text_results is None:
+                return None
+            return [(self.get_image_by_id(i), 1.0) for i in raw_text_results[:return_count]]
+
 
         if return_count == 1:
             best = int(np.argmax(scores))
@@ -131,13 +231,13 @@ class Database:
         top = np.argpartition(scores, -return_count)[-return_count:]          # O(N), unordered top k
         top = top[np.argsort(scores[top])[::-1]]        # sort only those k
         return [(self.get_image_by_id(int(ids[i])), float(scores[i])) for i in top]
-        
 
     
     def delete_image(self, path):
         cursor = self.connection.execute("DELETE FROM images WHERE path = ?", (path.lower(),))
         self.connection.commit()
         self._image_cache = None
+        self._text_cache = None
         return cursor.rowcount > 0
 
 

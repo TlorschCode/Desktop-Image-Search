@@ -6,6 +6,7 @@ import threading
 from model import ImageIndexer, embedding2bytes
 from database import Database
 from pipe_communication import ComError, Coms, Communication
+from search import Query, parse_query
 
 
 INDEX_PIPE_NAME = r"\\.\pipe\SigLIPIndexer"
@@ -55,7 +56,7 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
         try:
             print("Waiting for connection with index pipe...")
             wait_for_connection(pipe)
-            print("Connected!")
+            print("Connected to index pipe!")
 
 
             message = receive_message(pipe).strip()
@@ -69,13 +70,19 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
                 image_path = message[6:]
 
                 # check to see if image is already in database
+                model_lock.acquire()
                 image_sha256 = model.get_sha256(image_path)
+                model_lock.release()
+                
                 if image_sha256 is None:
                     send_message(pipe, ComError.ERROR__FILE_NOT_FOUND)
                 
                 # If exact image is not in database
                 if database.get_image_by_sha256(image_sha256) is None or database.get_image_by_path(image_path) is None:
+                    model_lock.acquire()
                     image_info = model.index_image(image_path)
+                    model_lock.release()
+                    
                     if image_info is None:
                         send_message(pipe, ComError.ERROR__BAD_FILE)
                     else:
@@ -111,7 +118,7 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
 
 
 
-def search_worker(model, model_lock: threading.Lock, running: threading.Event, database):
+def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: threading.Event, database):
     result_count = 5
 
     while running.is_set():
@@ -122,26 +129,29 @@ def search_worker(model, model_lock: threading.Lock, running: threading.Event, d
         try:
             print("Waiting for connection with search pipe...")
             wait_for_connection(pipe)
-            print("Connected!")
+            print("Connected to search pipe!")
             
 
             message = receive_message(pipe).strip()
             print(f"Received message: {message!r}", flush=True)
 
             if message == Coms:
-                send_message(pipe, "SHUTTING_DOWN")
+                send_message(pipe, Coms.SHUTDOWN.response())
                 running.clear()
 
+            elif message.startswith(Coms.SEARCH.message()):
+                raw_query = message[7:]
+                query = parse_query(raw_query)
 
-            elif message.startswith("SEARCH|"):
-                query_embedding = model.get_text_embedding(message[7:])
-
-                results = database.search_for_image_embed(query_embedding, result_count)
+                model_lock.acquire()
+                results = database.search(query, model, result_count)
+                model_lock.release()
                 if results is not None:
                     print(results)
-                    send_message(pipe, "FOUND")
+                    send_message(pipe, Coms.SEARCH.response())
+
             else:
-                send_message(pipe, "ERROR__UNKNOWN_COMMAND")
+                send_message(pipe, ComError.ERROR__UNKNOWN_COMMAND)
 
         
         except Exception as e:

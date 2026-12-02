@@ -25,6 +25,9 @@ WAIT_RETRY = {
 
 
 class Query:
+    """
+    Stores all as str
+    """
     def __init__( self, image_text_embed: str | None=None,
                   image_image_embed: str | None=None,
                   image_exact: str | None=None,
@@ -39,7 +42,7 @@ class Query:
     TEXT_EMBED_D = "*"
 
 
-    def extract_by_delimeter(self, query, delimeter):
+    def extract_by_delimeter(self, query, delimeter) -> tuple[str, str]:
         result = ""
         clobber = copy(query)
         if len(clobber) == 1 and delimeter in clobber:
@@ -59,9 +62,9 @@ class Query:
         if clobber[0] == " ":
             clobber[0] = ""
         return clobber, result
-        
 
-    def parse_query(self, query: str) -> Query:
+
+def parse_query(self, query: str) -> Query:
         result: Query = Query()
 
         clobber = copy(query)
@@ -69,12 +72,7 @@ class Query:
         # TODO: Test and check code for this part
         clobber, result.text_exact = self.extract_by_delimeter(clobber, self.TEXT_EXACT_D)
         clobber, result.text_text_embed = self.extract_by_delimeter(clobber, self.TEXT_EMBED_D)
-        
-        
-
-        
-        
-
+        result.image_text_embed = clobber
 
 def connect():
     deadline = time.monotonic() + CONNECT_TIMEOUT_MS / 1000
