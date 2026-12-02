@@ -4,8 +4,6 @@ SigLIP Downloads watcher.
 Watches a directory for image files and tells the SigLIP indexer (over a
 Windows named pipe) to INDEX new/changed images and DELETE removed/renamed
 ones.
-
-Requires:  pip install watchdog pywin32
 """
 
 import argparse
@@ -16,16 +14,19 @@ import tempfile
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
+from pipe_communication import ComError, Coms, Communication
 
+import csv
 import pywintypes
 import win32file
 import win32pipe
 import winerror
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+
 
 log = logging.getLogger("siglip.watcher")
 
@@ -46,6 +47,13 @@ Fingerprint = tuple[int, int]
 # CreateFile errors meaning "the server isn't ready yet, try again".
 _PIPE_NOT_READY = {winerror.ERROR_FILE_NOT_FOUND, winerror.ERROR_PIPE_BUSY}
 _WAIT_RETRY = {winerror.ERROR_SEM_TIMEOUT, winerror.ERROR_FILE_NOT_FOUND}
+WATCHING_MESSAGE = "Watching... Press Ctrl+C to stop."
+
+DEFAULT_WATCH_PATHS = [
+    Path.home() / "Downloads",
+    Path.home() / "Pictures",
+    Path.home() / "OneDrive/Pictures/Screenshots 1"
+]
 
 
 # -------------------------------------------------------------------
@@ -54,12 +62,17 @@ _WAIT_RETRY = {winerror.ERROR_SEM_TIMEOUT, winerror.ERROR_FILE_NOT_FOUND}
 
 @dataclass(frozen=True)
 class Config:
-    watch_path: Path
+    watch_paths: tuple[Path, ...]
     pipe_name: str
     connect_timeout_ms: int
     file_timeout_seconds: int
     settle_seconds: int         # files unmodified this long skip the stability polling
     log_path: Path | None       # None = don't write a log file
+    cache_path: Path | None
+
+
+class IndexerUnavailable(Exception):
+    """The indexer server is shutting down or can't be reached."""
 
 
 def parse_args() -> Config:
@@ -68,20 +81,27 @@ def parse_args() -> Config:
                    help="also write the log to --log-path")
     p.add_argument("--log-path", type=Path,
                    default=Path(tempfile.gettempdir()) / "SigLIPWatcher.log")
-    p.add_argument("--watch-path", type=Path, default=Path.home() / "Downloads")
+    p.add_argument("--watch-path", type=Path, action="append", dest="watch_paths",
+                   help="folder to watch; repeat for several (replaces the defaults)")
     p.add_argument("--pipe-name", default="SigLIPIndexer")
     p.add_argument("--connect-timeout-ms", type=int, default=5000)
     p.add_argument("--file-timeout-seconds", type=int, default=120)
     p.add_argument("--settle-seconds", type=int, default=10)
     args = p.parse_args()
 
+    paths = args.watch_paths or DEFAULT_WATCH_PATHS
+    normalized_paths = tuple(
+        dict.fromkeys(Path(os.path.abspath(path)) for path in paths)
+    )
+
     return Config(
-        watch_path=Path(os.path.abspath(args.watch_path)),
+        watch_paths=normalized_paths,
         pipe_name=args.pipe_name,
         connect_timeout_ms=args.connect_timeout_ms,
         file_timeout_seconds=args.file_timeout_seconds,
         settle_seconds=args.settle_seconds,
         log_path=args.log_path if args.log else None,
+        cache_path=Path(".indexed_cache.psv")
     )
 
 
@@ -142,15 +162,28 @@ class IndexerClient:
     """Sends INDEX / DELETE commands to the indexer server."""
 
     ACCEPTED_RESPONSES = {
-        "INDEX": frozenset({"OK", "INDEXED", "ALREADY_INDEXED"}),
-        "DELETE": frozenset({"OK", "DELETED", "NOT_FOUND"}),
+        "INDEX": frozenset({Coms.INDEX.response(), Coms.INDEX.response(1)}),
+        "DELETE": frozenset({Coms.DELETE.response()}),
     }
-    SHUTDOWN_RESPONSES = frozenset({"SHUTTING_DOWN", "SHUTDOWN"})
-    # ERROR_RESPONSES = frozenset({"ERROR_NOT_FOUND", "ERROR_BAD_FILE"})
+    SHUTDOWN_RESPONSES = frozenset({Coms.SHUTDOWN.message(), Coms.SHUTDOWN.response()})
+    SEARCH_RESPONSES = frozenset({Coms.SEARCH.response()})
 
     def __init__(self, pipe_name: str, connect_timeout_ms: int):
         self._pipe_path = rf"\\.\pipe\{pipe_name}"
         self._connect_timeout_ms = connect_timeout_ms
+
+    def is_available(self) -> bool:
+        """
+        True if the pipe exists. WaitNamedPipe only probes: it does not
+        connect, so it won't steal the server's single pipe instance.
+        """
+        try:
+            win32pipe.WaitNamedPipe(self._pipe_path, 1)
+            return True
+        except pywintypes.error as e:
+            # "Doesn't exist" means the server is gone; a timeout just
+            # means it exists but is busy.
+            return e.winerror != winerror.ERROR_FILE_NOT_FOUND
 
     def index(self, path: Path) -> bool:
         return self._send("INDEX", path)
@@ -180,6 +213,9 @@ class IndexerClient:
             return False
 
         if response in self.ACCEPTED_RESPONSES[command]:
+            return True
+
+        if response.split("|")[0] in self.SEARCH_RESPONSES:
             return True
 
         log.warning("Indexer reported a failure: %s", response)
@@ -293,21 +329,33 @@ class ImageWatcher:
         # Keys are case-normalized because Windows paths are case-insensitive.
         self._indexed: dict[str, Fingerprint] = {}
 
+        file_path = self._cfg.cache_path
+        if file_path.is_file():
+            with open(file_path, mode="r", newline="", encoding="utf-8") as file:
+                reader = csv.reader(file, delimiter="|")
+                next(reader, None)  # skip header
+                for row in reader:
+                    try:
+                        self._indexed[row[0]] = (int(row[1]), int(row[2]))
+                    except (IndexError, ValueError):
+                        continue   # skip malformed lines
+
     def run(self) -> None:
         log.info("Starting SigLIP watcher.")
-        log.info("Watching: %s", self._cfg.watch_path)
+        for folder in self._cfg.watch_paths:
+            log.info("Watching: %s", folder)
         log.info("Named pipe: %s", self._cfg.pipe_name)
 
         # Start watching before scanning so changes during startup aren't missed.
         observer = Observer()
-        observer.schedule(
-            _EventForwarder(self._events), str(self._cfg.watch_path), recursive=False
-        )
+        forwarder = _EventForwarder(self._events)
+        for folder in self._cfg.watch_paths:
+            observer.schedule(forwarder, str(folder), recursive=False)
         observer.start()
 
         try:
             self._scan_existing()
-            log.info("Watcher is running. Press Ctrl+C to stop.")
+            log.info(WATCHING_MESSAGE)
             self._event_loop()
         except KeyboardInterrupt:
             pass
@@ -322,10 +370,11 @@ class ImageWatcher:
     def _scan_existing(self) -> None:
         log.info("Scanning existing images...")
 
-        entries = sorted(self._cfg.watch_path.iterdir(), key=lambda p: p.name.lower())
-        for path in entries:
-            if is_image(path) and path.is_file():
-                self._process_image(path)
+        for folder in self._cfg.watch_paths:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+            for path in entries:
+                if is_image(path) and path.is_file():
+                    self._process_image(path)
 
         log.info("Initial scan complete.")
 
@@ -336,6 +385,8 @@ class ImageWatcher:
             try:
                 batch = [self._events.get(timeout=1)]
             except queue.Empty:
+                if not self._client.is_available():
+                    raise IndexerUnavailable("Indexer pipe no longer exists.")
                 continue
 
             # Collect everything that has queued up before processing it.
@@ -349,6 +400,10 @@ class ImageWatcher:
                 self._process_deleted(Path(path))
             for path in to_process:
                 self._process_image(Path(path))
+            
+            if to_delete or to_process:
+                log.info(WATCHING_MESSAGE)
+    
 
     @staticmethod
     def _dedupe(batch: list[tuple[Action, str]]) -> tuple[list[str], list[str]]:
@@ -384,10 +439,10 @@ class ImageWatcher:
 
         if self._client.index(path):
             self._indexed[key] = fingerprint
-            with open(".indexed_cache.psv", "a") as cache:
-                if cache.read() == "":
-                    cache.write("path|fingerprint\n")
-                cache.write(f"{key}|{fingerprint}\n")
+            with open(self._cfg.cache_path, "a", encoding="utf-8") as cache:
+                if cache.tell() == 0:
+                    cache.write("path|size|mtime_ns\n")
+                cache.write(f"{key}|{fingerprint[0]}|{fingerprint[1]}\n")
             log.info("Successfully submitted image: %s", path)
         else:
             log.error("Image indexing failed: %s", path)
@@ -452,8 +507,16 @@ def main() -> None:
     cfg = parse_args()
     configure_logging(cfg.log_path)
 
-    if not cfg.watch_path.is_dir():
-        raise FileNotFoundError(f"Watch directory does not exist: {cfg.watch_path}")
+    for folder in cfg.watch_paths:
+        if not folder.is_dir():
+            log.warning("Skipping missing watch folder: %s", folder)
+
+    cfg = replace(
+        cfg,
+        watch_paths=tuple(folder for folder in cfg.watch_paths if folder.is_dir()),
+    )
+    if not cfg.watch_paths:
+        raise FileNotFoundError("None of the watch folders exist.")
 
     if cfg.log_path is not None:
         log.info("Logging enabled. Log file: %s", cfg.log_path)

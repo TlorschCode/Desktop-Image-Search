@@ -1,6 +1,7 @@
 import sqlite3
 from model import ImageInfo
 import numpy as np
+from pipe_communication import ComError, Coms, Communication
 
 class Database:
     def __init__(self, database_path=r"C:\SCRIPTS\database\images.db"):
@@ -55,12 +56,12 @@ class Database:
         cursor = self.connection.execute(sql, row_data)
         self.connection.commit()
 
-        self.image_cache = None
+        self._image_cache = None
 
         if cursor.rowcount == 0:
-            return "ALREADY_INDEXED"
+            return Coms.INDEX.response(1)
         else:
-            return "INDEXED"
+            return Coms.INDEX.response()
 
     def get_image_by_sha256(self, sha256) -> ImageInfo | None:
         cursor = self.connection.execute(
@@ -77,7 +78,7 @@ class Database:
     def get_image_by_path(self, path) -> ImageInfo | None:
         cursor = self.connection.execute(
             "SELECT path, width, height, file_size, format, image_embedding, sha256, raw_text, text_embedding FROM images WHERE path = ? LIMIT 1",
-            (path,)
+            (path.lower(),)
         )
         
         row = cursor.fetchone()
@@ -134,7 +135,7 @@ class Database:
 
     
     def delete_image(self, path):
-        cursor = self.connection.execute("DELETE FROM images WHERE path = ?", (path,))
+        cursor = self.connection.execute("DELETE FROM images WHERE path = ?", (path.lower(),))
         self.connection.commit()
         self._image_cache = None
         return cursor.rowcount > 0

@@ -49,12 +49,14 @@ class ImageIndexer():
             local_files_only=True
         )
         
+        print("Loading image model")
         self.model = AutoModel.from_pretrained(
             MODEL_ID,
             local_files_only=True
         ).to(self.device)
         
         self.model.eval()
+        print("Loading text model")
         self.ocr = RapidOCR(
             params={
                 "Det.engine_type": EngineType.TORCH,
@@ -112,7 +114,8 @@ class ImageIndexer():
         # Load an image
         try:
             image = Image.open(image_path)
-        except:
+        except Exception as e:
+            print(f"Could not decode {image_path}: {type(e).__name__}: {e}")
             return None
         width, height = image.size
         img_format = image.format
