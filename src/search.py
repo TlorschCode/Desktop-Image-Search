@@ -1,8 +1,7 @@
-
 import sys
 import time
 import pywintypes
-import copy
+import copy as cpy
 import win32file
 import win32pipe
 import winerror
@@ -24,6 +23,27 @@ WAIT_RETRY = {
 }
 
 
+def extract_by_delimeter(query, delimeter) -> tuple[str, str | None]:
+    result = None   # None (not "") so callers can tell "delimiter not used" from "empty"
+    clobber = query.split(delimeter)
+    if len(clobber) == 1 and delimeter in clobber:
+        prop = clobber[0]
+    elif len(clobber) == 2:
+        if clobber[0] == delimeter:
+            result = clobber[0]
+            clobber.pop(0)
+        else:
+            result = clobber[1]
+            clobber.pop(1)
+    elif len(clobber) == 3:
+        result = clobber[1]
+        # remove space at end of first section so that result doesn't have two spaces next to each other
+        clobber[0] = clobber[0].rstrip(" ")
+        clobber.pop(1)  # remove the delimited part so it doesn't leak into the remaining query
+    clobber = "".join(clobber).lstrip(" ")
+    return clobber, (result or None)
+
+
 class Query:
     """
     Stores all as str
@@ -42,37 +62,16 @@ class Query:
     TEXT_EMBED_D = "*"
 
 
-    def extract_by_delimeter(self, query, delimeter) -> tuple[str, str]:
-        result = ""
-        clobber = copy(query)
-        if len(clobber) == 1 and delimeter in clobber:
-            prop = clobber[0]
-        elif len(clobber) == 2:
-            if clobber[0] == delimeter:
-                result = clobber[0]
-                clobber.pop(0)
-            else:
-                result = clobber[1]
-                clobber.pop(1)
-        elif len(clobber) == 3:
-            result = clobber[1]
-            # remove space at end of first section so that result doesn't have two spaces next to each other
-            clobber[0][len(clobber[0] - 1)] = "" if clobber[0][len(clobber[0] - 1)] == " " else clobber[0][len(clobber[0] - 1)]
-        clobber = "".join(clobber)
-        if clobber[0] == " ":
-            clobber[0] = ""
-        return clobber, result
+def parse_query(query: str) -> Query:
+    result: Query = Query()
 
+    clobber = query
 
-def parse_query(self, query: str) -> Query:
-        result: Query = Query()
-
-        clobber = copy(query)
-
-        # TODO: Test and check code for this part
-        clobber, result.text_exact = self.extract_by_delimeter(clobber, self.TEXT_EXACT_D)
-        clobber, result.text_text_embed = self.extract_by_delimeter(clobber, self.TEXT_EMBED_D)
-        result.image_text_embed = clobber
+    # TODO: Test and check code for this part
+    clobber, result.text_exact = extract_by_delimeter(clobber, result.TEXT_EXACT_D)
+    clobber, result.text_text_embed = extract_by_delimeter(clobber, result.TEXT_EMBED_D)
+    result.image_text_embed = clobber or None
+    return result
 
 def connect():
     deadline = time.monotonic() + CONNECT_TIMEOUT_MS / 1000
@@ -116,47 +115,40 @@ def connect():
             time.sleep(0.05)
 
 
-def search(pipe, query):
-    message = f"{Coms.SEARCH.message()}|{query}\n"
-    win32file.WriteFile(pipe, message.encode("utf-8"))
+def search(query):
+    # The server serves one message per connection and then disconnects,
+    # so open a fresh connection for every query.
+    pipe = connect()
+    try:
+        message = f"{Coms.SEARCH.message()}{query}\n"
+        win32file.WriteFile(pipe, message.encode("utf-8"))
 
-    _, response = win32file.ReadFile(pipe, PIPE_BUFFER_SIZE)
+        _, response = win32file.ReadFile(pipe, PIPE_BUFFER_SIZE)
 
-    return response.decode("utf-8").strip()
+        return response.decode("utf-8").strip()
+    finally:
+        win32file.CloseHandle(pipe)
 
 
 def main():
-    pipe = None
+    print("Enter search queries (type '.exitsearch' to quit).\n")
 
-    try:
-        print("Connecting to SigLIP indexer...")
-        pipe = connect()
-        print("Connected! Enter search queries (type 'exit' to quit).\n")
+    while True:
+        query = input("Search> ").strip()
 
-        while True:
-            query = input("Search> ").strip()
+        if query.lower() in (".exitsearch",):
+            break
 
-            if query.lower() in ("exit", "quit"):
-                break
+        if not query:
+            continue
 
-            if not query:
-                continue
+        try:
+            response = search(query)
+            print(f"\n{response}\n")
 
-            try:
-                response = search(pipe, query)
-                print(f"\n{response}\n")
-
-            except pywintypes.error as e:
-                print(f"Pipe communication failed: {e}")
-                break
-
-    except Exception as e:
-        print(f"Could not connect to indexer: {e}")
-
-    finally:
-        if pipe is not None:
-            win32file.CloseHandle(pipe)
-            print("Disconnected.")
+        except (pywintypes.error, TimeoutError) as e:
+            # One failed query shouldn't end the session; the next one reconnects.
+            print(f"Search failed: {e}\n")
 
 
 if __name__ == "__main__":

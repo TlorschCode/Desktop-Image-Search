@@ -88,7 +88,7 @@ class ImageIndexer():
 
     def get_text_embedding(self, text: str):
         inputs = self.processor(
-            text=[text],
+            text=[text.lower()],   # SigLIP2 was trained on lowercased text
             padding="max_length",
             truncation=True,
             max_length=64,
@@ -142,5 +142,3 @@ class ImageIndexer():
         text_embedding = self.get_text_embedding(raw_text)
 
         return ImageInfo(image_path, width, height, os.path.getsize(image_path), img_format, img_features, self.get_sha256(image_path), raw_text, text_embedding)
-
-

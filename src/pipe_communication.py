@@ -2,13 +2,13 @@
 class Communication:
     def __init__(self, message: str, response: list[str]):
         self.msg = message
-        self.response = response
+        self.rsponse = response
 
     def message(self):
         return self.msg
 
     def response(self, index=0):
-        return self.response[index]
+        return self.rsponse[index]
 
 
 class Coms:

@@ -64,24 +64,22 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
 
             if message == Coms.SHUTDOWN.message:
                 send_message(pipe, Coms.SHUTDOWN.response())
-                running = False
+                running.clear()
 
             elif message.startswith(Coms.INDEX.message()):
                 image_path = message[6:]
 
                 # check to see if image is already in database
-                model_lock.acquire()
-                image_sha256 = model.get_sha256(image_path)
-                model_lock.release()
+                with model_lock:
+                    image_sha256 = model.get_sha256(image_path)
                 
                 if image_sha256 is None:
                     send_message(pipe, ComError.ERROR__FILE_NOT_FOUND)
                 
                 # If exact image is not in database
                 if database.get_image_by_sha256(image_sha256) is None or database.get_image_by_path(image_path) is None:
-                    model_lock.acquire()
-                    image_info = model.index_image(image_path)
-                    model_lock.release()
+                    with model_lock:
+                        image_info = model.index_image(image_path)
                     
                     if image_info is None:
                         send_message(pipe, ComError.ERROR__BAD_FILE)
@@ -89,11 +87,10 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
                         result = database.add_image(image_info)
                         send_message(pipe, Coms.INDEX.response())
                 else:
-                    send_message(pipe, Coms.INDEX.response(1))
+                        send_message(pipe, Coms.INDEX.response(1))
 
-            elif message.startswith(Coms.DELETE.message): # responses: DELETED | NOT_FOUND
+            elif message.startswith(Coms.DELETE.message()): # responses: DELETED | NOT_FOUND
                 image_path = message[7:]
-                
                 if database.delete_image(image_path):
                     send_message(pipe, Coms.DELETE.response())
                 else:
@@ -118,7 +115,7 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
 
 
 
-def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: threading.Event, database):
+def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: threading.Event, database: Database):
     result_count = 5
 
     while running.is_set():
@@ -132,7 +129,7 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
             print("Connected to search pipe!")
             
 
-            message = receive_message(pipe).strip()
+            message = receive_message(pipe).replace("\n", "")
             print(f"Received message: {message!r}", flush=True)
 
             if message == Coms:
@@ -141,14 +138,28 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
 
             elif message.startswith(Coms.SEARCH.message()):
                 raw_query = message[7:]
-                query = parse_query(raw_query)
+                print(raw_query)
+                if ".setresultcount" in raw_query:
+                    try:
+                        result_count = int(raw_query.replace(".setresultcount").strip())
+                    except ValueError:
+                        pass
+                else:
+                    query = parse_query(raw_query)
 
-                model_lock.acquire()
-                results = database.search(query, model, result_count)
-                model_lock.release()
-                if results is not None:
-                    print(results)
-                    send_message(pipe, Coms.SEARCH.response())
+                    with model_lock:
+                        results = database.search(query, model, result_count)
+                    
+                    if results is not None:
+                        print("RESULTS")
+                        for result in results:
+                            print(f"    {result[0].path}")
+                        send_message(pipe, Coms.SEARCH.response())
+                    else:
+                        # Always answer, otherwise the client's ReadFile fails when we disconnect.
+                        # Swap this literal for a constant in pipe_communication if you have one.
+                        print("NO RESULTS")
+                        send_message(pipe, "NO_RESULTS")
 
             else:
                 send_message(pipe, ComError.ERROR__UNKNOWN_COMMAND)
@@ -185,13 +196,18 @@ def main():
 
     index_thread = threading.Thread(
         target=index_worker,
-        args=(model, model_lock, running)
+        args=(model, model_lock, running, database)
     )
 
     search_thread = threading.Thread(
         target=search_worker,
-        args=(model, model_lock, running)
+        args=(model, model_lock, running, database)
     )
+    index_thread.start()
+    search_thread.start()
+
+    index_thread.join()
+    search_thread.join()
 
     # while True:
     #     query = input("Search Query:  ")

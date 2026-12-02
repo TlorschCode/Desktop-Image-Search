@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from model import ImageInfo, ImageIndexer, embedding2bytes
 import numpy as np
 from pipe_communication import ComError, Coms, Communication
@@ -7,7 +8,10 @@ from search import Query
 
 class Database:
     def __init__(self, database_path=r"C:\SCRIPTS\database\images.db"):
-        self.connection = sqlite3.connect(database_path)
+        self.path = database_path
+        self._local = threading.local()      # per-thread sqlite connections
+        self._cache_lock = threading.Lock()  # guards _image_cache / _text_cache
+
         self.connection.execute("""
         CREATE TABLE IF NOT EXISTS images (
             id        INTEGER PRIMARY KEY,
@@ -22,8 +26,16 @@ class Database:
             text_embedding BLOB   NOT NULL
         )
         """)
+        self.connection.execute("PRAGMA journal_mode=WAL")  # persists in the db file, once is enough
         self._image_cache = None
         self._text_cache = None
+
+    @property
+    def connection(self):
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._local.conn = sqlite3.connect(self.path, timeout=30)
+        return conn
 
     
     def add_image(self, image_info: ImageInfo):
@@ -44,8 +56,9 @@ class Database:
         cursor = self.connection.execute(sql, row_data)
         self.connection.commit()
 
-        self._image_cache = None
-        self._text_cache = None
+        with self._cache_lock:
+            self._image_cache = None
+            self._text_cache = None
 
         if cursor.rowcount == 0:
             return Coms.INDEX.response(1)
@@ -113,6 +126,10 @@ class Database:
         cursor = self.connection.execute("SELECT id, raw_text FROM images")
         return cursor.fetchall()
 
+    def get_blank_text_ids(self) -> np.ndarray:
+        rows = self.connection.execute("SELECT id FROM images WHERE TRIM(raw_text) = ''").fetchall()
+        return np.array([r[0] for r in rows], dtype=np.int64)
+
     def search_raw_text(self, search_term: str) -> list[int]:
         escaped = search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"%{escaped}%"
@@ -146,16 +163,18 @@ class Database:
     def _get_image_matrix(self, ids=None):
         if ids is not None:
             return self._build_matrix(lambda: self.get_all_image_embeddings(ids))
-        if self._image_cache is None:
-            self._image_cache = self._build_matrix(self.get_all_image_embeddings)
-        return self._image_cache
+        with self._cache_lock:
+            if self._image_cache is None:
+                self._image_cache = self._build_matrix(self.get_all_image_embeddings)
+            return self._image_cache
 
     def _get_text_matrix(self, ids=None):
         if ids is not None:
             return self._build_matrix(lambda: self.get_all_image_embeddings(ids))
-        if self._text_cache is None:
-            self._text_cache = self._build_matrix(self.get_all_text_embeddings)
-        return self._text_cache
+        with self._cache_lock:
+            if self._text_cache is None:
+                self._text_cache = self._build_matrix(self.get_all_text_embeddings)
+            return self._text_cache
 
     # def search_for_image_embed(self, text_embedding, return_count=1):
     #     ids, matrix = self._get_image_matrix()
@@ -207,6 +226,9 @@ class Database:
             else:
                 text_text_embed /= np.linalg.norm(text_text_embed)
                 text_embed_scores = text_matrix @ text_text_embed
+                # Images with no OCR text all share the embedding of "", which can outscore real matches.
+                # -1.0 is the cosine minimum, so they sink to the bottom (and avoid inf when averaging).
+                text_embed_scores[np.isin(ids, self.get_blank_text_ids())] = -1.0
 
         scores = None
         if image_embed_scores is not None and text_embed_scores is not None:
@@ -236,10 +258,15 @@ class Database:
     def delete_image(self, path):
         cursor = self.connection.execute("DELETE FROM images WHERE path = ?", (path.lower(),))
         self.connection.commit()
-        self._image_cache = None
-        self._text_cache = None
+        with self._cache_lock:
+            self._image_cache = None
+            self._text_cache = None
         return cursor.rowcount > 0
 
 
     def close(self):
-        self.connection.close()
+        # Only closes the calling thread's connection (sqlite3 enforces the thread check on close too).
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            del self._local.conn
