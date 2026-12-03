@@ -10,7 +10,7 @@ from pipe_communication import ComError, Coms, Communication
 
 PIPE_NAME = r"\\.\pipe\SigLIPSearch"
 CONNECT_TIMEOUT_MS = 5000
-PIPE_BUFFER_SIZE = 4096
+PIPE_BUFFER_SIZE = 65536
 
 PIPE_NOT_READY = {
     winerror.ERROR_FILE_NOT_FOUND,

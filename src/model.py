@@ -73,17 +73,21 @@ class ImageIndexer():
         try:
             with open(image_path, "rb") as file:
                 return hashlib.file_digest(file, "sha256").hexdigest()
-        except:
+        except FileNotFoundError:
             return None
 
     
-    def extract_text(self, image_path: str) -> str:
-        results = self.ocr(image_path)
+    def extract_text(self, image_path: str) -> str | None:
+        try:
+            results = self.ocr(image_path)
 
-        if results.txts is None:
-            return ""
+            if results.txts is None:
+                return ""
 
-        return " ".join(results.txts)
+            return " ".join(results.txts)
+        except Exception:
+            return None
+
 
 
     def get_text_embedding(self, text: str):
@@ -139,6 +143,9 @@ class ImageIndexer():
 
         
         raw_text = self.extract_text(image_path)
+        if raw_text is None:
+            raw_text = ""
+        
         text_embedding = self.get_text_embedding(raw_text)
 
         return ImageInfo(image_path, width, height, os.path.getsize(image_path), img_format, img_features, self.get_sha256(image_path), raw_text, text_embedding)

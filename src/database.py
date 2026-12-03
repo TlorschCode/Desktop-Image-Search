@@ -170,7 +170,7 @@ class Database:
 
     def _get_text_matrix(self, ids=None):
         if ids is not None:
-            return self._build_matrix(lambda: self.get_all_image_embeddings(ids))
+            return self._build_matrix(lambda: self.get_all_text_embeddings(ids))
         with self._cache_lock:
             if self._text_cache is None:
                 self._text_cache = self._build_matrix(self.get_all_text_embeddings)
@@ -197,6 +197,9 @@ class Database:
     #     return [(self.get_image_by_id(int(ids[i])), float(scores[i])) for i in top]
 
     def search(self, query: Query, indexer: ImageIndexer, return_count=5):
+        if return_count <= 0:
+            return None
+        
         raw_text_results = None
         if query.text_exact is not None:
             raw_text_results = self.search_raw_text(query.text_exact)
@@ -247,7 +250,7 @@ class Database:
         if return_count == 1:
             best = int(np.argmax(scores))
             image = self.get_image_by_id(int(ids[best]))
-            return image, float(scores[best])
+            return [image, float(scores[best])]
 
         return_count = min(return_count, len(scores))
         top = np.argpartition(scores, -return_count)[-return_count:]          # O(N), unordered top k

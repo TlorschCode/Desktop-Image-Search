@@ -15,7 +15,7 @@ class Coms:
     SHUTDOWN = Communication("SHUTDOWN", ["SHUTTING_DOWN"])
     INDEX = Communication("INDEX|", ["INDEXED", "ALREADY_INDEXED"])
     DELETE = Communication("DELETE|", ["DELETED"])
-    SEARCH = Communication("SEARCH|", ["SEARCHED"])
+    SEARCH = Communication("SEARCH|", ["SEARCHED|"])
 
 
 class ComError:

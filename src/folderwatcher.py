@@ -39,7 +39,7 @@ IMAGE_EXTENSIONS = frozenset({
 
 STABLE_POLLS_REQUIRED = 3       # unchanged polls before a file counts as finished
 POLL_INTERVAL_SECONDS = 1.0
-PIPE_BUFFER_SIZE = 4096
+PIPE_BUFFER_SIZE = 65536
 
 # (size, mtime_ns): changes whenever the file is written to.
 Fingerprint = tuple[int, int]
@@ -330,15 +330,34 @@ class ImageWatcher:
         self._indexed: dict[str, Fingerprint] = {}
 
         file_path = self._cfg.cache_path
-        if file_path.is_file():
+        if file_path is not None and file_path.is_file():
+            has_duplicate_paths = False
             with open(file_path, mode="r", newline="", encoding="utf-8") as file:
                 reader = csv.reader(file, delimiter="|")
                 next(reader, None)  # skip header
                 for row in reader:
                     try:
-                        self._indexed[row[0]] = (int(row[1]), int(row[2]))
+                        key = row[0]
+                        fingerprint = (int(row[1]), int(row[2]))
                     except (IndexError, ValueError):
                         continue   # skip malformed lines
+                    has_duplicate_paths |= key in self._indexed
+                    self._indexed[key] = fingerprint
+            if has_duplicate_paths:
+                self._save_cache()
+
+    def _save_cache(self) -> None:
+        cache_path = self._cfg.cache_path
+        if cache_path is None:
+            return
+
+        temp_path = cache_path.with_name(f"{cache_path.name}.tmp")
+        with open(temp_path, "w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file, delimiter="|")
+            writer.writerow(("path", "size", "mtime_ns"))
+            for path, (size, mtime_ns) in self._indexed.items():
+                writer.writerow((path, size, mtime_ns))
+        os.replace(temp_path, cache_path)
 
     def run(self) -> None:
         log.info("Starting SigLIP watcher.")
@@ -439,10 +458,7 @@ class ImageWatcher:
 
         if self._client.index(path):
             self._indexed[key] = fingerprint
-            with open(self._cfg.cache_path, "a", encoding="utf-8") as cache:
-                if cache.tell() == 0:
-                    cache.write("path|size|mtime_ns\n")
-                cache.write(f"{key}|{fingerprint[0]}|{fingerprint[1]}\n")
+            self._save_cache()
             log.info("Successfully submitted image: %s", path)
         else:
             log.error("Image indexing failed: %s", path)
@@ -455,11 +471,13 @@ class ImageWatcher:
 
         # Forget the local fingerprint even if the database request fails.
         self._indexed.pop(os.path.normcase(path), None)
+        self._save_cache()
 
         if self._client.delete(path):
             log.info("Successfully submitted deletion: %s", path)
         else:
             log.error("Image deletion failed: %s", path)
+
 
     def _wait_until_ready(self, path: Path) -> Fingerprint | None:
         """

@@ -21,7 +21,7 @@ def create_named_pipe(pipe_name):
         win32pipe.PIPE_WAIT,              # blocking operations
         1,          # Maximum simultaneous instances
         4096,       # Output buffer
-        4096,       # Input buffer
+        65536,      # Input buffer
         0,          # Default timeout
         None        # Default security attributes
     )
@@ -36,7 +36,7 @@ def wait_for_connection(pipe):
 
 
 def receive_message(pipe):
-    _, data = win32file.ReadFile(pipe, 4096)
+    _, data = win32file.ReadFile(pipe, 65536)
     return data.decode("utf-8")
 
 
@@ -75,18 +75,19 @@ def index_worker(model, model_lock: threading.Lock, running: threading.Event, da
                 
                 if image_sha256 is None:
                     send_message(pipe, ComError.ERROR__FILE_NOT_FOUND)
-                
-                # If exact image is not in database
-                if database.get_image_by_sha256(image_sha256) is None or database.get_image_by_path(image_path) is None:
-                    with model_lock:
-                        image_info = model.index_image(image_path)
-                    
-                    if image_info is None:
-                        send_message(pipe, ComError.ERROR__BAD_FILE)
-                    else:
-                        result = database.add_image(image_info)
-                        send_message(pipe, Coms.INDEX.response())
+
                 else:
+                    # If exact image is not in database
+                    if database.get_image_by_sha256(image_sha256) is None or database.get_image_by_path(image_path) is None:
+                        with model_lock:
+                            image_info = model.index_image(image_path)
+                        
+                        if image_info is None:
+                            send_message(pipe, ComError.ERROR__BAD_FILE)
+                        else:
+                            result = database.add_image(image_info)
+                            send_message(pipe, Coms.INDEX.response())
+                    else:
                         send_message(pipe, Coms.INDEX.response(1))
 
             elif message.startswith(Coms.DELETE.message()): # responses: DELETED | NOT_FOUND
@@ -132,7 +133,7 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
             message = receive_message(pipe).replace("\n", "")
             print(f"Received message: {message!r}", flush=True)
 
-            if message == Coms:
+            if message == Coms.SHUTDOWN.message:
                 send_message(pipe, Coms.SHUTDOWN.response())
                 running.clear()
 
@@ -141,7 +142,7 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
                 print(raw_query)
                 if ".setresultcount" in raw_query:
                     try:
-                        result_count = int(raw_query.replace(".setresultcount").strip())
+                        result_count = int(raw_query.replace(".setresultcount", "").strip())
                     except ValueError:
                         pass
                 else:
@@ -151,10 +152,8 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
                         results = database.search(query, model, result_count)
                     
                     if results is not None:
-                        print("RESULTS")
-                        for result in results:
-                            print(f"    {result[0].path}")
-                        send_message(pipe, Coms.SEARCH.response())
+                        response = "\n".join(results)
+                        send_message(pipe, f"{Coms.SEARCH.response()}{response}")
                     else:
                         # Always answer, otherwise the client's ReadFile fails when we disconnect.
                         # Swap this literal for a constant in pipe_communication if you have one.
