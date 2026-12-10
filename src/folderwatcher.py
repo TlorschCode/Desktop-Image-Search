@@ -521,8 +521,7 @@ class ImageWatcher:
 # Entry point
 # -------------------------------------------------------------------
 
-def main() -> None:
-    cfg = parse_args()
+def run(cfg: Config) -> None:
     configure_logging(cfg.log_path)
 
     for folder in cfg.watch_paths:
@@ -541,6 +540,10 @@ def main() -> None:
 
     client = IndexerClient(cfg.pipe_name, cfg.connect_timeout_ms)
     ImageWatcher(cfg, client).run()
+
+
+def main() -> None:
+    run(parse_args())
 
 
 if __name__ == "__main__":

@@ -152,7 +152,7 @@ def search_worker(model: ImageIndexer, model_lock: threading.Lock, running: thre
                         results = database.search(query, model, result_count)
                     
                     if results is not None:
-                        response = "\n".join(results)
+                        response = "\n".join(image.path for image, _score in results)
                         send_message(pipe, f"{Coms.SEARCH.response()}{response}")
                     else:
                         # Always answer, otherwise the client's ReadFile fails when we disconnect.

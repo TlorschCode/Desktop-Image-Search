@@ -144,7 +144,17 @@ def main():
 
         try:
             response = search(query)
-            print(f"\n{response}\n")
+            if response == "NO_RESULTS":
+                print("  No results.")
+            elif response.startswith(Coms.SEARCH.response()):
+                paths = response[len(Coms.SEARCH.response()):].splitlines()
+                if paths:
+                    for path in paths:
+                        print(f"  {path}")
+                else:
+                    print("  No results.")
+            else:
+                print(f"Search failed: unexpected response: {response}\n")
 
         except (pywintypes.error, TimeoutError) as e:
             # One failed query shouldn't end the session; the next one reconnects.

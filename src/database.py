@@ -7,7 +7,7 @@ from search import Query
 
 
 class Database:
-    def __init__(self, database_path=r"C:\SCRIPTS\database\images.db"):
+    def __init__(self, database_path=r"C:\Program Files\PhotoFinder\database\images.db"):
         self.path = database_path
         self._local = threading.local()      # per-thread sqlite connections
         self._cache_lock = threading.Lock()  # guards _image_cache / _text_cache
@@ -250,7 +250,7 @@ class Database:
         if return_count == 1:
             best = int(np.argmax(scores))
             image = self.get_image_by_id(int(ids[best]))
-            return [image, float(scores[best])]
+            return [(image, float(scores[best]))]
 
         return_count = min(return_count, len(scores))
         top = np.argpartition(scores, -return_count)[-return_count:]          # O(N), unordered top k
